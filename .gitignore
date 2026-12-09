@@ -1,0 +1,14 @@
+# ===== Office 临时锁文件 =====
+# Word / PowerPoint / Excel 打开文档时生成的临时文件，例如 ~$论文.docx
+~$*
+# LibreOffice 锁文件
+.~lock.*#
+
+# ===== 系统 / 编辑器杂项 =====
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+.vscode/
+.idea/
