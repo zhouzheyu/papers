@@ -8,6 +8,8 @@ step6-8后面细看
 
 logical layout metadata is updated in the worker path after forward returns
 
+这个KV entry迁移是谁做的
+
 
 
 insight：KV eviction 的粒度是 token级，PagedAttention分配/回收显存的粒度都是block级。驱逐token之后，physical block 仍然属于 Request A，不能被释放重新分配。这个granularity mismatch导致了块内碎片（intra-block fragmentation）。
@@ -15,7 +17,7 @@ insight：KV eviction 的粒度是 token级，PagedAttention分配/回收显存�
 vToken的解决方案：token-level virtualization layer，进一步把 “上层token语义” 和 “下层block管理” 分离。
 
 * 向上，vToken 给 eviction policy 暴露 token-level interface。上层 policy 只负责保留 / 删除某个token。
-* 向下：
+* 向下：allocator 和 attention kernel 不变
   * logical-to-physical mapping
   * 刷新compact前后的 slot mapping
   * reclaims physical blocks by asynchronously repacking live tokens
@@ -89,10 +91,13 @@ vToken的解决方案：token-level virtualization layer，进一步把 “上�
 
 逻辑的`evict_token()` 并不等价于物理 `free()`，只需要修改token table。
 
-对外暴露三个API：
+对上层暴露两个API：
 
 * evict_token(req_id, token_id)：它只做 \(\text{liveness}=0\)。
 * sync_new_tokens(req_id, block_ids, total_len)： decode 新生成一个 token，block manager 已经把它写到显存的对应位置，Token Table 就新增一行 T4 → (Block8, offset0), live。
+
+对reclamation backend暴露一个API：
+
 * apply_moves(req_id, moves)：作为reclamation backend 使用的内部接口，假设Backend 做了一次 relocation，实际 GPU copy 完成后，然后 Backend 调用apply_move，Token Table 更新Block id + offset。
 
 canonical table 放 CPU
@@ -138,7 +143,7 @@ stable logical token view while physical KV locations change underneath
 * amortize checks over multiple scheduling iterations，每隔若干次迭代检查全局$F$，不是每个 iteration 都检查。
 * rate-limit reclamation attempts：检查到F高，也不是无限频繁触发。
 
-只有fragmentation真的likely actionable，才调用**planner**。
+只有fragmentation真的likely actionable，才调用 **planner**。
 
 #### 3.3.2 Headroom-Aware Admission
 
@@ -183,23 +188,21 @@ vToken 尝试 reclamation 必须满足的三个条件：
 
 ![image-20260903190343698](media/vtoken-05.png)
 
+一次 decode step 包含：
+
+* **attention forward**, which reads the KV cache and is HBM-bandwidth bound
+* **FFN forward**, which is compute bound
+* **post-forwardwork** (sampling, scheduling, next-step preprocessing), which is dominated by CPU-side logic with low GPU utilization.
+
 Post-forward包括 sampling、scheduling、下一步预处理，更多是 CPU-side work，GPU 利用率较低。
 
 为了避免带宽竞争，在 post-forward 阶段进行 KV copy。
 
-为了保证正确性，必须在current step's forward结束之后，再进行KV copy。
+为了保证正确性，必须在current step's forward结束之后，再进行KV copy（由**cuda copy engine**完成）。
 
 CUDA Event：当KV copy时间长于post-forward，形成正确性约束。
 
 如果采用最粗暴的cudaDeviceSynchronize()，CPU 会launch copy、CPU停住等待、copy结束、CPU继续scheduler/preprocessing，这就把CPU post-forward work一起阻塞掉。而用stream.wait_event(E)，CPU 做的只是告诉GPU“下一次attention在event E之后执行”，然后 CPU 自己继续sampling、scheduling、preprocessing，所以CPU不等待copy。
-
-什么时候才能 free source blocks？
-
-必须等① KV copy完成、② 新layout成为有效layout、③ Token Table更新、④ slot mapping切换到新layout，之后旧 source blocks 才能真正回 free pool。
-
-logical layout metadata is updated in the worker path after forward returns
-
-没看懂，后面细看...
 
 ### 3.4 Integration with the Scheduler
 
